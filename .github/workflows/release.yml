@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.27"
+  LDFLAGS_PKG: github.com/AliHzSec/rawlink/cmd/version
+
+jobs:
+  # ---- Linux: fully static binaries via musl toolchain + static libpcap ----
+  build-linux:
+    name: Build linux/${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            target: linux_amd64
+            container: muslcc/x86_64:x86_64-linux-musl
+            host: ""
+            goarm: ""
+          - arch: arm64
+            target: linux_arm64
+            container: muslcc/x86_64:aarch64-linux-musl
+            host: aarch64-linux-musl
+            goarm: ""
+          - arch: arm
+            target: linux_armv7
+            container: muslcc/x86_64:arm-linux-musleabihf
+            host: arm-linux-musleabihf
+            goarm: "7"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build static binary
+        run: |
+          mkdir -p artifacts/${{ matrix.target }}
+          docker run --rm -i \
+            -v "$PWD:/src" -w /src \
+            -e GOARCH='${{ matrix.arch }}' \
+            -e GOARM='${{ matrix.goarm }}' \
+            -e HOST_TRIPLE='${{ matrix.host }}' \
+            -e OUT='artifacts/${{ matrix.target }}/rawlink' \
+            -e VERSION='${{ github.ref_name }}' \
+            -e GIT_COMMIT='${{ github.sha }}' \
+            -e LDFLAGS_PKG='${{ env.LDFLAGS_PKG }}' \
+            ${{ matrix.container }} sh -eus <<'EOF'
+          apk update
+          apk add --no-cache git bash tar wget make flex bison linux-headers
+          wget -q https://go.dev/dl/go1.27.0.linux-amd64.tar.gz
+          tar -C /usr/local -xzf go1.27.0.linux-amd64.tar.gz
+          export PATH=$PATH:/usr/local/go/bin
+          git config --global --add safe.directory /src
+
+          wget -q https://www.tcpdump.org/release/libpcap-1.10.6.tar.gz
+          tar -xzf libpcap-1.10.6.tar.gz
+          cd libpcap-1.10.6
+          [ -n "$HOST_TRIPLE" ] && HOST_FLAG="--host=$HOST_TRIPLE" || HOST_FLAG=""
+          ./configure $HOST_FLAG --prefix=/opt/libpcap \
+            --disable-shared --disable-dbus --disable-bluetooth \
+            --disable-usb --with-pcap=linux >/dev/null
+          make -j"$(nproc)" >/dev/null 2>&1
+          make install >/dev/null
+          cd /src
+
+          export CGO_ENABLED=1 GOOS=linux CC=gcc
+          export PKG_CONFIG_PATH=/opt/libpcap/lib/pkgconfig
+          export CGO_CFLAGS="-I/opt/libpcap/include"
+          export CGO_LDFLAGS="-L/opt/libpcap/lib -lpcap"
+          BUILD_TIME=$(date -u "+%Y-%m-%d %H:%M:%S UTC")
+          go build -a -trimpath \
+            -ldflags "-s -w -buildid= -linkmode external -extldflags '-static' \
+              -X '${LDFLAGS_PKG}.Version=${VERSION}' \
+              -X '${LDFLAGS_PKG}.GitCommit=${GIT_COMMIT}' \
+              -X '${LDFLAGS_PKG}.GitTag=${VERSION}' \
+              -X '${LDFLAGS_PKG}.BuildTime=${BUILD_TIME}'" \
+            -o "$OUT" ./cmd
+          EOF
+
+      - name: Upload binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: artifacts/${{ matrix.target }}/rawlink
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---- Package, checksum, sign, attest, publish ----
+  release:
+    name: Package and publish
+    needs: [build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub Release
+      id-token: write # Sigstore keyless signing + attestations
+      attestations: write # GitHub artifact attestations
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download prebuilt binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+
+      - name: Package archives and checksums
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist stage
+          for d in artifacts/*/; do
+            target="$(basename "$d")"
+            os="${target%%_*}"
+            arch="${target#"${os}"_}"
+            name="rawlink_${VERSION}_${os}_${arch}"
+            s="stage/${name}"
+            mkdir -p "$s/example"
+            cp README.md LICENSE "$s/"
+            cp example/*.yaml.example "$s/example/"
+            cp "$d/rawlink" "$s/"
+            chmod +x "$s/rawlink"
+            tar -czf "dist/${name}.tar.gz" -C stage "$name"
+          done
+          (cd dist && sha256sum rawlink_* > SHA256SUMS)
+          echo "Artifacts:"; ls -1 dist
+
+      - name: Sign checksums (Sigstore keyless)
+        run: |
+          cosign sign-blob --yes \
+            --bundle dist/SHA256SUMS.cosign.bundle \
+            dist/SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/rawlink_*"

@@ -1,0 +1,23 @@
+version: "2"
+
+linters:
+  enable:
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - errcheck
+    - misspell
+  exclusions:
+    rules:
+      # Best-effort / cleanup calls whose returned error is not actionable:
+      # deferred Close, deadline setters, DSCP/checksum setup, buffer reset,
+      # and UDP stream teardown. Ignoring these is intentional and idiomatic;
+      # genuinely meaningful returns are handled explicitly in code.
+      - linters:
+          - errcheck
+        text: 'Error return value of `[^`]*\.(Close|CloseUDP|SetDeadline|SetReadDeadline|SetWriteDeadline|SetDSCP|SetNetworkLayerForChecksum|Clear)` is not checked'
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
