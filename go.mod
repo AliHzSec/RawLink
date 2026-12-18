@@ -7,7 +7,7 @@ require (
 	github.com/gopacket/gopacket v1.8.1
 	github.com/spf13/cobra v1.10.2
 	github.com/xtaci/kcp-go/v5 v5.7.12
-	github.com/xtaci/smux v1.5.53
+	github.com/xtaci/smux v2.0.1+incompatible
 	golang.org/x/crypto v0.61.0
 )
 
