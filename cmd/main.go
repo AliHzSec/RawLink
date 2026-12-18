@@ -15,8 +15,8 @@ import (
 
 var rootCmd = &cobra.Command{
 	Use:   "rawlink",
-	Short: "rawlink - a high-performance packet-based tunnel",
-	Long:  "rawlink is a high-performance packet-based tunneling implementation written in Go.\nRaw packets. Reliable transport.",
+	Short: "rawlink - a high-performance tunnel",
+	Long:  "rawlink is a high-performance tunneling implementation.",
 }
 
 func main() {
